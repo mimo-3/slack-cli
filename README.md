@@ -62,6 +62,21 @@ slack-cli send -c '#general' -m 'hello' --profile work
 `--token` `--profile` `--format`（table・json・yaml・csv・tsv・id-only）`--json`
 `--dry-run` `--no-color`。
 
+## 本文とファイルをまとめて送る
+
+```bash
+printf "本文\n" | slack-cli send -c '#general' -f - --attach report.pdf --attach data.xls
+printf "本文\n" | slack-cli upload -c '#general' --message-file - -f report.pdf -f data.xls
+slack-cli upload -f report.pdf -f data.xls --json
+```
+
+`send -f -` と `upload --message-file -` は標準入力を読む。`--message-file` と `--message` は排他。
+`upload -f` と `send --attach` は最大10ファイルを受け取り、全ファイルを読み込んでから1回の完了APIで投稿する。
+`--filename`・`--title`・`--filetype` は単一ファイルのみ。`--attach` は `--image`・予約送信と併用できない。
+0バイトファイルと同一パスの重複指定は拒否する。本文は4000文字まで。`--dry-run` はファイル名と本文を表示し、送信しない。
+`send --attach` で blocks を指定した場合は blocks を投稿し、`-m` のテキストは initial_comment に送らない。
+`send --attach` でチャンネル名を指定する場合は名前解決に `channels:read` が必要。
+
 ## 本文と画像をまとめて送る
 
 ```bash
@@ -77,7 +92,7 @@ slack-cli upload -c '#general' -f report.csv --blocks-file body.json --profile w
 ```
 
 `upload` は `--channel` を省略すると非公開アップロードになる。
-`--thread`・`--message`・`--blocks`・`--blocks-file` には `--channel` が必要。
+`--thread`・`--message`・`--message-file`・`--blocks`・`--blocks-file` には `--channel` が必要。
 `--blocks` と `--blocks-file` は JSON 配列を受け取り、互いに併用できない。`--message` と blocks も併用できない。
 JSON と table の出力にはファイル ID が含まれる。
 
