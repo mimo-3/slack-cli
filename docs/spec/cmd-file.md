@@ -1,5 +1,7 @@
 # ファイル系コマンド仕様（upload / download / canvas / bookmark）
 
+`upload -f` は最大10個まで繰り返せる。`--message-file <FILE>` は本文ファイルを読み、`-` は標準入力を読む。`--message` と排他で channel が必要。複数ファイル時は `--filename`・`--title`・`--filetype` を拒否する。`--blocks-file -` は標準入力に対応せずエラー。
+
 Rust版の `upload` は `--channel` が任意。省略時は非公開アップロードとなる。
 `--thread` / `--message` / `--blocks` / `--blocks-file` は channel 必須で、blocks と message は排他。
 blocksのフォーム送信と出力は [common-upload.md](common-upload.md) の追加仕様に従う。

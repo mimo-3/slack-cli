@@ -51,9 +51,9 @@ pub struct UploadCommand {
     #[arg(short, long, value_name = "CHANNEL")]
     pub channel: Option<String>,
 
-    /// File path to upload
+    /// File path to upload (repeatable; maximum 10)
     #[arg(short, long, value_name = "FILE")]
-    pub file: Option<String>,
+    pub file: Vec<String>,
 
     /// Text content to upload as snippet
     #[arg(long, value_name = "CONTENT")]
@@ -70,6 +70,10 @@ pub struct UploadCommand {
     /// Initial comment with the file (requires --channel; conflicts with blocks)
     #[arg(short, long, value_name = "MESSAGE")]
     pub message: Option<String>,
+
+    /// Read the initial comment from a file or stdin (-)
+    #[arg(long, value_name = "FILE")]
+    pub message_file: Option<String>,
 
     /// Block Kit JSON array accompanying the file (requires --channel)
     #[arg(long, value_name = "JSON")]
@@ -96,6 +100,7 @@ pub async fn run(
     if cmd.channel.is_none()
         && (cmd.thread.is_some()
             || cmd.message.is_some()
+            || cmd.message_file.is_some()
             || cmd.blocks.is_some()
             || cmd.blocks_file.is_some())
     {
@@ -103,55 +108,44 @@ pub async fn run(
             "--thread, --message and --blocks/--blocks-file require --channel".into(),
         ));
     }
+    if cmd.message.is_some() && cmd.message_file.is_some() {
+        return Err(SlackCliError::Validation(
+            "Cannot use --message with --message-file".into(),
+        ));
+    }
+    let message = match &cmd.message_file {
+        Some(path) => Some(super::send::read_text_source(
+            path,
+            &mut std::io::stdin().lock(),
+        )?),
+        None => cmd.message.clone(),
+    };
     let blocks = super::send::load_blocks(cmd.blocks.as_deref(), cmd.blocks_file.as_deref())?;
-    if blocks.is_some() && cmd.message.is_some() {
+    if blocks.is_some() && message.is_some() {
         return Err(SlackCliError::Validation(
             "Cannot use --message with blocks".into(),
         ));
     }
     validate_thread_ts(cmd.thread.as_deref())?;
-    let (data, filename) = load_payload(&cmd)?;
-    let title = cmd.title.clone().unwrap_or_else(|| filename.clone());
-
+    let payloads = load_payloads(&cmd)?;
+    validate_comment(message.as_deref())?;
     let channel_id = match &cmd.channel {
         Some(channel) => Some(resolve_channel_id(client, channel).await?),
         None => None,
     };
-
-    let files = if client.dry_run {
-        // 実データ POST は本体クライアントのリトライ層を通らないので、
-        // dry-run はここで打ち切って 3 段とも撃たない。
-        eprintln!(
-            "[dry-run] would upload {} bytes as \"{filename}\" to {}",
-            data.len(),
-            channel_id.as_deref().unwrap_or("private storage")
-        );
-        Vec::new()
-    } else {
-        let (upload_url, file_id) = get_upload_url(
-            client,
-            &filename,
-            data.len() as u64,
-            cmd.filetype.as_deref(),
-        )
-        .await?;
-
-        post_file_data(client, &upload_url, data).await?;
-
-        let response = complete_upload(
-            client,
-            &CompleteUpload {
-                file_id: &file_id,
-                title: &title,
-                channel_id: channel_id.as_deref(),
-                thread_ts: cmd.thread.as_deref(),
-                initial_comment: cmd.message.as_deref(),
-                blocks: blocks.as_ref(),
-            },
-        )
-        .await?;
-        collect_files(&response)
-    };
+    let files = upload_many(
+        client,
+        payloads,
+        &UploadOptions {
+            channel_id: channel_id.as_deref(),
+            thread_ts: cmd.thread.as_deref(),
+            initial_comment: message.as_deref(),
+            blocks: blocks.as_ref(),
+            filetype: cmd.filetype.as_deref(),
+            title: cmd.title.as_deref(),
+        },
+    )
+    .await?;
 
     write_success_line(
         &mut std::io::stderr(),
@@ -174,24 +168,116 @@ pub async fn run(
 ///
 /// `--file` はファイル名が basename にフォールバックするが、`--content` は
 /// `--filename` 未指定なら常に `file.txt` になる（TS 版の非対称をそのまま維持）。
-fn load_payload(cmd: &UploadCommand) -> Result<(Vec<u8>, String), SlackCliError> {
-    match (cmd.file.as_deref(), cmd.content.as_deref()) {
-        (Some(_), Some(_)) => Err(SlackCliError::Validation(ERR_BOTH_SOURCES.to_string())),
-        (None, None) => Err(SlackCliError::Validation(ERR_NO_SOURCE.to_string())),
-        (Some(path), None) => {
-            let data = std::fs::read(path)
-                .map_err(|_| SlackCliError::File(format!("File not found: {path}")))?;
-            let name = cmd.filename.clone().unwrap_or_else(|| basename(path));
-            Ok((data, name))
-        }
-        (None, Some(content)) => {
-            let name = cmd
-                .filename
-                .clone()
-                .unwrap_or_else(|| DEFAULT_CONTENT_FILENAME.to_string());
-            Ok((content.as_bytes().to_vec(), name))
-        }
+pub(crate) type Payload = (Vec<u8>, String);
+
+pub(crate) fn load_files(paths: &[String]) -> Result<Vec<Payload>, SlackCliError> {
+    if paths.len() > 10 {
+        return Err(SlackCliError::Validation(
+            "At most 10 files can be uploaded at once".into(),
+        ));
     }
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .iter()
+        .map(|path| {
+            let canonical = std::fs::canonicalize(path)
+                .map_err(|e| SlackCliError::File(format!("Error reading file {path}: {e}")))?;
+            if !seen.insert(canonical) {
+                return Err(SlackCliError::Validation(format!(
+                    "Duplicate file path: {path}"
+                )));
+            }
+            let data = std::fs::read(path)
+                .map_err(|e| SlackCliError::File(format!("Error reading file {path}: {e}")))?;
+            if data.is_empty() {
+                return Err(SlackCliError::Validation(format!("File is empty: {path}")));
+            }
+            Ok((data, basename(path)))
+        })
+        .collect()
+}
+
+fn load_payloads(cmd: &UploadCommand) -> Result<Vec<Payload>, SlackCliError> {
+    if !cmd.file.is_empty() && cmd.content.is_some() {
+        return Err(SlackCliError::Validation(ERR_BOTH_SOURCES.into()));
+    }
+    if cmd.file.is_empty() && cmd.content.is_none() {
+        return Err(SlackCliError::Validation(ERR_NO_SOURCE.into()));
+    }
+    if cmd.file.len() > 1
+        && (cmd.filename.is_some() || cmd.title.is_some() || cmd.filetype.is_some())
+    {
+        return Err(SlackCliError::Validation(
+            "--filename, --title and --filetype require exactly one file".into(),
+        ));
+    }
+    let mut payloads = if let Some(content) = &cmd.content {
+        vec![(content.as_bytes().to_vec(), DEFAULT_CONTENT_FILENAME.into())]
+    } else {
+        load_files(&cmd.file)?
+    };
+    if let Some(name) = &cmd.filename {
+        payloads[0].1 = name.clone();
+    }
+    Ok(payloads)
+}
+
+pub(crate) fn validate_comment(message: Option<&str>) -> Result<(), SlackCliError> {
+    if message.is_some_and(|s| s.chars().count() > 4000) {
+        return Err(SlackCliError::Validation(
+            "Initial comment must be at most 4000 characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct UploadOptions<'a> {
+    pub channel_id: Option<&'a str>,
+    pub thread_ts: Option<&'a str>,
+    pub initial_comment: Option<&'a str>,
+    pub blocks: Option<&'a Value>,
+    pub filetype: Option<&'a str>,
+    pub title: Option<&'a str>,
+}
+
+pub(crate) async fn upload_many(
+    client: &SlackClient,
+    payloads: Vec<Payload>,
+    opts: &UploadOptions<'_>,
+) -> Result<Vec<Value>, SlackCliError> {
+    if client.dry_run {
+        let files: Vec<Value> = payloads
+            .iter()
+            .map(|(_, name)| json!({"name": name}))
+            .collect();
+        eprintln!(
+            "[dry-run] files: {:?}\nmessage: {}",
+            files,
+            opts.initial_comment.unwrap_or("")
+        );
+        if let Some(blocks) = opts.blocks {
+            eprintln!("blocks: {blocks}");
+        }
+        return Ok(files);
+    }
+    let mut files = Vec::new();
+    for (data, filename) in payloads {
+        let (url, id) = get_upload_url(client, &filename, data.len() as u64, opts.filetype).await?;
+        post_file_data(client, &url, data).await?;
+        files.push(json!({"id": id, "title": opts.title.unwrap_or(&filename)}));
+    }
+    let response = complete_upload(
+        client,
+        &CompleteUpload {
+            files: &files,
+            channel_id: opts.channel_id,
+            thread_ts: opts.thread_ts,
+            initial_comment: opts.initial_comment,
+            blocks: opts.blocks,
+        },
+    )
+    .await?;
+    Ok(collect_files(&response))
 }
 
 fn basename(path: &str) -> String {
@@ -309,8 +395,7 @@ fn is_trusted_upload_url(url: &url::Url, base_url: &url::Url) -> bool {
 }
 
 struct CompleteUpload<'a> {
-    file_id: &'a str,
-    title: &'a str,
+    files: &'a [Value],
     channel_id: Option<&'a str>,
     thread_ts: Option<&'a str>,
     initial_comment: Option<&'a str>,
@@ -322,7 +407,7 @@ async fn complete_upload(
     client: &SlackClient,
     opts: &CompleteUpload<'_>,
 ) -> Result<Value, SlackCliError> {
-    let files_json = serde_json::to_string(&json!([{ "id": opts.file_id, "title": opts.title }]))?;
+    let files_json = serde_json::to_string(opts.files)?;
 
     let blocks_json = opts.blocks.map(serde_json::to_string).transpose()?;
     let mut params: Vec<(&str, &str)> = vec![("files", &files_json)];
@@ -353,8 +438,7 @@ pub(crate) async fn upload_private(
     complete_upload(
         client,
         &CompleteUpload {
-            file_id: &id,
-            title: filename,
+            files: &[json!({"id": id, "title": filename})],
             channel_id: None,
             thread_ts: None,
             initial_comment: None,
@@ -396,6 +480,370 @@ mod tests {
 
     use crate::cli::Cli;
     use crate::output::OutputFormat;
+
+    #[tokio::test]
+    async fn message_file_and_conflicts_are_validated() {
+        let server = MockServer::start().await;
+        mount_upload_flow(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let message = dir.path().join("multiattach-message.txt");
+        std::fs::write(&message, "　本文").unwrap();
+        let mut cmd = command("C0123456789");
+        cmd.content = Some("data".into());
+        cmd.message_file = Some(message.to_string_lossy().into_owned());
+        run(cmd, &client_for(&server), &json_opts()).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            form_urlencoded_value(
+                body_of(&requests, "files.completeUploadExternal"),
+                "initial_comment"
+            ),
+            "　本文"
+        );
+        let before = requests.len();
+        for path in [
+            "/nonexistent/multiattach-message",
+            message.to_str().unwrap(),
+        ] {
+            let mut cmd = command("C0123456789");
+            cmd.content = Some("data".into());
+            cmd.message_file = Some(path.into());
+            if path == message.to_str().unwrap() {
+                cmd.blocks = Some("[]".into());
+            }
+            assert!(run(cmd, &client_for(&server), &json_opts()).await.is_err());
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
+    }
+
+    #[test]
+    fn comments_accept_4000_unicode_characters_and_reject_4001() {
+        assert!(validate_comment(Some(&"あ".repeat(4000))).is_ok());
+        assert!(validate_comment(Some(&"あ".repeat(4001))).is_err());
+    }
+
+    #[tokio::test]
+    async fn blocks_file_dash_rejected_for_both_commands() {
+        let server = MockServer::start().await;
+        let mut cmd = command("C0123456789");
+        cmd.content = Some("data".into());
+        cmd.blocks_file = Some("-".into());
+        let err = run(cmd, &client_for(&server), &json_opts())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not support stdin"));
+        let cli = Cli::try_parse_from([
+            "slack-cli",
+            "send",
+            "-c",
+            "C0123456789",
+            "--blocks-file",
+            "-",
+        ])
+        .unwrap();
+        let crate::cli::Command::Send(cmd) = cli.command else {
+            panic!()
+        };
+        let err = super::super::send::run(cmd, &client_for(&server), &json_opts())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not support stdin"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_duplicate_and_multiple_filetype_fail_before_requests() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("multiattach-a");
+        let empty = dir.path().join("multiattach-empty");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        for paths in [
+            vec![a.to_str().unwrap(), empty.to_str().unwrap()],
+            vec![a.to_str().unwrap(), a.to_str().unwrap()],
+        ] {
+            let mut cmd = command("C0123456789");
+            cmd.file = paths.iter().map(|p| p.to_string()).collect();
+            assert!(run(cmd, &client_for(&server), &json_opts()).await.is_err());
+        }
+        let mut cmd = command("C0123456789");
+        cmd.file = vec![
+            a.to_string_lossy().into_owned(),
+            empty.to_string_lossy().into_owned(),
+        ];
+        cmd.filetype = Some("csv".into());
+        assert!(run(cmd, &client_for(&server), &json_opts())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("--filetype"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn multi_upload_and_send_attachment_dry_run_no_requests() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("multiattach-a");
+        let b = dir.path().join("multiattach-b");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let mut cmd = command("C0123456789");
+        cmd.file = vec![
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ];
+        cmd.message = Some("hello".into());
+        let client = client_for(&server).with_dry_run(true);
+        run(cmd, &client, &json_opts()).await.unwrap();
+        let cli = Cli::try_parse_from([
+            "slack-cli",
+            "send",
+            "-c",
+            "C0123456789",
+            "-m",
+            "hello",
+            "--attach",
+            a.to_str().unwrap(),
+            "--attach",
+            b.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::cli::Command::Send(cmd) = cli.command else {
+            panic!()
+        };
+        super::super::send::run(cmd, &client, &json_opts())
+            .await
+            .unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn second_upload_url_failure_does_not_complete() {
+        use wiremock::matchers::body_string_contains;
+        let server = MockServer::start().await;
+        mount_upload_flow(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/files.getUploadURLExternal"))
+            .and(body_string_contains("filename=multiattach-b"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"ok":false,"error":"failed"})),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("multiattach-a");
+        let b = dir.path().join("multiattach-b");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let mut cmd = command("C0123456789");
+        cmd.file = vec![
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ];
+        assert!(run(cmd, &client_for(&server), &json_opts()).await.is_err());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/files.getUploadURLExternal")
+                .count(),
+            2
+        );
+        assert!(requests
+            .iter()
+            .any(|r| r.url.path().starts_with("/upload/")));
+        assert!(!requests
+            .iter()
+            .any(|r| r.url.path() == "/files.completeUploadExternal"));
+    }
+
+    #[tokio::test]
+    async fn send_attachment_blocks_replace_initial_comment_and_dm_resolves() {
+        let server = MockServer::start().await;
+        mount_upload_flow(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/users.lookupByEmail"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"ok":true,"user":{"id":"U0123456789"}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/conversations.open"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"ok":true,"channel":{"id":"D0123456789"}})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("multiattach-a");
+        std::fs::write(&a, b"a").unwrap();
+        let cli = Cli::try_parse_from([
+            "slack-cli",
+            "send",
+            "--email",
+            "test@example.com",
+            "-m",
+            "fallback",
+            "-b",
+            "[{\"type\":\"divider\"}]",
+            "--attach",
+            a.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::cli::Command::Send(cmd) = cli.command else {
+            panic!()
+        };
+        super::super::send::run(cmd, &client_for(&server), &json_opts())
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body = body_of(&requests, "files.completeUploadExternal");
+        assert_eq!(form_urlencoded_value(body, "channel_id"), "D0123456789");
+        assert_eq!(
+            serde_json::from_str::<Value>(&form_urlencoded_value(body, "blocks")).unwrap()[0]
+                ["type"],
+            "divider"
+        );
+        assert!(!body.contains("initial_comment"));
+    }
+
+    #[tokio::test]
+    async fn send_attachment_rejects_eleven_before_requests() {
+        let server = MockServer::start().await;
+        let mut args = vec!["slack-cli", "send", "-c", "C0123456789"];
+        for _ in 0..11 {
+            args.extend(["--attach", "unused"]);
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        let crate::cli::Command::Send(cmd) = cli.command else {
+            panic!()
+        };
+        let err = super::super::send::run(cmd, &client_for(&server), &json_opts())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("10 files"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn multiple_files_are_completed_once_and_prevalidated() {
+        let server = MockServer::start().await;
+        mount_upload_flow(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pdf");
+        let b = dir.path().join("b.xls");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let mut cmd = command("C0123456789");
+        cmd.file = vec![
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ];
+        cmd.message = Some("hello".into());
+        run(cmd, &client_for(&server), &json_opts()).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/files.completeUploadExternal")
+                .count(),
+            1
+        );
+        let body = body_of(&requests, "files.completeUploadExternal");
+        let files: Value = serde_json::from_str(&form_urlencoded_value(body, "files")).unwrap();
+        assert_eq!(files.as_array().unwrap().len(), 2);
+        assert_eq!(files[0]["title"], "a.pdf");
+        assert_eq!(files[1]["title"], "b.xls");
+        assert_eq!(form_urlencoded_value(body, "initial_comment"), "hello");
+
+        let before = requests.len();
+        let mut invalid = command("C0123456789");
+        invalid.file = vec![
+            a.to_string_lossy().into_owned(),
+            "/nonexistent/multiattach-file".into(),
+        ];
+        assert!(run(invalid, &client_for(&server), &json_opts())
+            .await
+            .is_err());
+        let mut too_many = command("C0123456789");
+        too_many.file = vec![a.to_string_lossy().into_owned(); 11];
+        assert!(run(too_many, &client_for(&server), &json_opts())
+            .await
+            .is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn send_attach_shares_all_files_in_one_completion() {
+        let server = MockServer::start().await;
+        mount_upload_flow(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pdf");
+        let b = dir.path().join("b.xls");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let cli = Cli::try_parse_from([
+            "slack-cli",
+            "send",
+            "-c",
+            "C0123456789",
+            "-m",
+            "hello",
+            "--attach",
+            a.to_str().unwrap(),
+            "--attach",
+            b.to_str().unwrap(),
+            "--thread",
+            "1700000000.000100",
+        ])
+        .unwrap();
+        let crate::cli::Command::Send(cmd) = cli.command else {
+            panic!("expected send")
+        };
+        super::super::send::run(cmd, &client_for(&server), &json_opts())
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/files.completeUploadExternal")
+                .count(),
+            1
+        );
+        let body = body_of(&requests, "files.completeUploadExternal");
+        let files: Value = serde_json::from_str(&form_urlencoded_value(body, "files")).unwrap();
+        assert_eq!(files.as_array().unwrap().len(), 2);
+        assert_eq!(form_urlencoded_value(body, "initial_comment"), "hello");
+        assert_eq!(
+            form_urlencoded_value(body, "thread_ts"),
+            "1700000000.000100"
+        );
+        assert!(!requests.iter().any(|r| r.url.path() == "/chat.postMessage"));
+    }
+
+    #[test]
+    fn rejects_multiple_file_overrides_and_message_conflicts() {
+        let mut cmd = command("C0123456789");
+        cmd.file = vec!["a".into(), "b".into()];
+        cmd.title = Some("title".into());
+        assert!(load_payloads(&cmd)
+            .unwrap_err()
+            .to_string()
+            .contains("--title"));
+        cmd.title = None;
+        cmd.filename = Some("name".into());
+        assert!(load_payloads(&cmd)
+            .unwrap_err()
+            .to_string()
+            .contains("--filename"));
+    }
 
     #[tokio::test]
     async fn silent_upload_omits_sharing_fields_and_preserves_id() {
@@ -470,6 +918,16 @@ mod tests {
             cmd.message = message.map(str::to_string);
             assert!(run(cmd, &client_for(&server), &json_opts()).await.is_err());
         }
+        let mut cmd = command("C0123456789");
+        cmd.content = Some("hello".into());
+        cmd.message = Some("text".into());
+        cmd.message_file = Some("-".into());
+        assert!(run(cmd, &client_for(&server), &json_opts()).await.is_err());
+        let mut cmd = command("unused");
+        cmd.channel = None;
+        cmd.content = Some("hello".into());
+        cmd.message_file = Some("-".into());
+        assert!(run(cmd, &client_for(&server), &json_opts()).await.is_err());
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
@@ -482,11 +940,12 @@ mod tests {
     fn command(channel: &str) -> UploadCommand {
         UploadCommand {
             channel: Some(channel.to_string()),
-            file: None,
+            file: Vec::new(),
             content: None,
             filename: None,
             title: None,
             message: None,
+            message_file: None,
             blocks: None,
             blocks_file: None,
             filetype: None,
@@ -584,12 +1043,12 @@ mod tests {
     #[test]
     fn file_and_content_are_mutually_exclusive_and_one_is_required() {
         let mut cmd = command("general");
-        assert_eq!(load_payload(&cmd).unwrap_err().to_string(), ERR_NO_SOURCE);
+        assert_eq!(load_payloads(&cmd).unwrap_err().to_string(), ERR_NO_SOURCE);
 
-        cmd.file = Some("notes.md".into());
+        cmd.file = vec!["notes.md".into()];
         cmd.content = Some("hi".into());
         assert_eq!(
-            load_payload(&cmd).unwrap_err().to_string(),
+            load_payloads(&cmd).unwrap_err().to_string(),
             ERR_BOTH_SOURCES
         );
     }
@@ -597,11 +1056,11 @@ mod tests {
     #[test]
     fn missing_files_report_the_path() {
         let mut cmd = command("general");
-        cmd.file = Some("/nonexistent/path/report.csv".into());
-        let err = load_payload(&cmd).unwrap_err();
+        cmd.file = vec!["/nonexistent/path/report.csv".into()];
+        let err = load_payloads(&cmd).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "File not found: /nonexistent/path/report.csv"
+            "Error reading file /nonexistent/path/report.csv: No such file or directory (os error 2)"
         );
         assert_eq!(err.code(), Some(crate::error::CODE_FILE));
     }
@@ -610,12 +1069,12 @@ mod tests {
     fn content_without_filename_defaults_to_file_txt() {
         let mut cmd = command("general");
         cmd.content = Some("hello".into());
-        let (data, filename) = load_payload(&cmd).unwrap();
+        let (data, filename) = load_payloads(&cmd).unwrap().remove(0);
         assert_eq!(data, b"hello");
         assert_eq!(filename, DEFAULT_CONTENT_FILENAME);
 
         cmd.filename = Some("snippet.py".into());
-        assert_eq!(load_payload(&cmd).unwrap().1, "snippet.py");
+        assert_eq!(load_payloads(&cmd).unwrap()[0].1, "snippet.py");
     }
 
     #[test]
@@ -625,8 +1084,8 @@ mod tests {
         std::fs::write(&path, b"a,b\n1,2\n").unwrap();
 
         let mut cmd = command("general");
-        cmd.file = Some(path.to_string_lossy().into_owned());
-        assert_eq!(load_payload(&cmd).unwrap().1, "report.csv");
+        cmd.file = vec![path.to_string_lossy().into_owned()];
+        assert_eq!(load_payloads(&cmd).unwrap()[0].1, "report.csv");
     }
 
     #[test]
@@ -914,8 +1373,7 @@ mod tests {
         let response = complete_upload(
             &client_for(&server),
             &CompleteUpload {
-                file_id: &file_id,
-                title: "report.csv",
+                files: &[json!({"id": file_id, "title": "report.csv"})],
                 channel_id: Some("C0123456789"),
                 thread_ts: None,
                 initial_comment: None,

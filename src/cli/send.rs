@@ -4,7 +4,7 @@
 //! `channel_not_found` が返ったときだけ `conversations.list` で名前解決して 1 度だけ再送する。
 //! 先に解決を挟まないのは、`channels:read` が無いトークンでの送信を壊さないため。
 
-use std::io::Write;
+use std::io::{Read, Write};
 
 use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use clap::Args;
@@ -73,6 +73,10 @@ pub struct SendCommand {
     #[arg(long, value_name = "PATH")]
     pub image: Vec<String>,
 
+    /// File to attach (repeatable; at most 10)
+    #[arg(long, value_name = "PATH")]
+    pub attach: Vec<String>,
+
     /// Alternative text for all attached images (defaults to each filename)
     #[arg(long, value_name = "TEXT", requires = "image")]
     pub image_alt: Option<String>,
@@ -115,11 +119,22 @@ pub async fn run(
         Utc::now().timestamp(),
     )?;
 
+    if !cmd.attach.is_empty() && (!cmd.image.is_empty() || cmd.at.is_some() || cmd.after.is_some())
+    {
+        return Err(SlackCliError::Validation(
+            "--attach cannot be combined with --image, --at or --after".into(),
+        ));
+    }
+    let attachments = super::upload::load_files(&cmd.attach)?;
     let text = read_message_text(&cmd)?;
     let mut blocks = match &cmd.blocks_file {
         Some(path) => Some(read_blocks_file(path)?),
         None => inline_blocks,
     };
+
+    if !attachments.is_empty() && blocks.is_none() {
+        super::upload::validate_comment(Some(&text))?;
+    }
 
     // Validate and read every image before any write, including DM creation.
     let images = load_images(&cmd)?;
@@ -164,6 +179,39 @@ pub async fn run(
     }
 
     let (channel, label) = resolve_target(client, &target).await?;
+
+    if !attachments.is_empty() {
+        if client.dry_run && blocks.is_some() {
+            eprintln!("[dry-run] fallback text: {text}");
+        }
+        let channel_id = if client.dry_run {
+            channel.clone()
+        } else {
+            crate::cli::common::resolve_channel_id(client, &channel).await?
+        };
+        let files = super::upload::upload_many(
+            client,
+            attachments,
+            &super::upload::UploadOptions {
+                channel_id: Some(&channel_id),
+                thread_ts: cmd.thread.as_deref(),
+                initial_comment: if text.is_empty() || blocks.is_some() {
+                    None
+                } else {
+                    Some(&text)
+                },
+                blocks: blocks.as_ref(),
+                filetype: None,
+                title: None,
+            },
+        )
+        .await?;
+        return finish(
+            global,
+            &format!("✓ Files sent to {label}"),
+            &json!({"channel": channel_id, "files": files, "message": text}),
+        );
+    }
 
     let mut body = json!({ "channel": channel, "text": text });
     if let Some(thread) = &cmd.thread {
@@ -287,7 +335,8 @@ fn validate_message_or_file(cmd: &SendCommand) -> Result<(), SlackCliError> {
         || cmd.file.is_some()
         || cmd.blocks.is_some()
         || cmd.blocks_file.is_some()
-        || !cmd.image.is_empty();
+        || !cmd.image.is_empty()
+        || !cmd.attach.is_empty();
     if !has_body {
         return Err(SlackCliError::Validation(ERR_NO_MESSAGE.to_string()));
     }
@@ -475,13 +524,31 @@ fn format_iso8601_millis(unix_seconds: i64) -> String {
 
 fn read_message_text(cmd: &SendCommand) -> Result<String, SlackCliError> {
     match &cmd.file {
-        Some(path) => read_lossy(path)
-            .map_err(|e| SlackCliError::File(format!("Error reading file {path}: {e}"))),
+        Some(path) => read_text_source(path, &mut std::io::stdin().lock()),
         None => Ok(cmd.message.clone().unwrap_or_default()),
     }
 }
 
+pub(crate) fn read_text_source(path: &str, input: &mut impl Read) -> Result<String, SlackCliError> {
+    let bytes = if path == "-" {
+        let mut bytes = Vec::new();
+        input
+            .read_to_end(&mut bytes)
+            .map_err(|e| SlackCliError::File(format!("Error reading stdin: {e}")))?;
+        bytes
+    } else {
+        std::fs::read(path)
+            .map_err(|e| SlackCliError::File(format!("Error reading file {path}: {e}")))?
+    };
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn read_blocks_file(path: &str) -> Result<Value, SlackCliError> {
+    if path == "-" {
+        return Err(SlackCliError::Validation(
+            "--blocks-file does not support stdin".into(),
+        ));
+    }
     let raw = read_lossy(path)
         .map_err(|e| SlackCliError::File(format!("Error reading blocks file {path}: {e}")))?;
     let parsed: Value = serde_json::from_str(&raw)
@@ -696,6 +763,43 @@ mod tests {
             }
             assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 3);
         }
+    }
+
+    #[test]
+    fn stdin_text_is_read_lossily_and_preserves_unicode() {
+        let mut input = std::io::Cursor::new("　本文\n".as_bytes());
+        assert_eq!(read_text_source("-", &mut input).unwrap(), "　本文\n");
+    }
+
+    #[tokio::test]
+    async fn attachment_conflicts_do_not_write() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("multiattach-existing.txt");
+        std::fs::write(&file, b"fixture").unwrap();
+        let image = dir.path().join("multiattach-image.png");
+        std::fs::write(&image, b"fixture").unwrap();
+        for extra in [
+            vec!["--image", image.to_str().unwrap()],
+            vec!["--after", "1"],
+            vec!["--at", "2000000000"],
+        ] {
+            let mut args = vec![
+                "slack-cli",
+                "send",
+                "-c",
+                "C0123456789",
+                "--attach",
+                file.to_str().unwrap(),
+            ];
+            args.extend(extra);
+            let cmd = parse(&args);
+            let err = run(cmd, &client_for(&server), &table_opts())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("--attach cannot be combined"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
