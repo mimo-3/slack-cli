@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- ファイル読み込みエラーの文言を `File not found: <path>` から `Error reading file <path>: <OS error>` に変更。
+- `upload --dry-run` の JSON 出力は `files: []` ではなく、送信予定のファイル名を `files[].name` に含める。
+
+- `send -f -` と `upload --message-file` で標準入力やファイルから本文を読み込み。
+- `upload -f` と `send --attach` で最大10ファイルを1投稿にまとめる。
+
 ## 0.3.0
 
 - `upload` の `--channel` を任意にし、省略時はどこにも共有しない非公開アップロードに対応。
